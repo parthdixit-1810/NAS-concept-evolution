@@ -31,6 +31,8 @@ def main():
     p.add_argument('--epochs', type=int, default=1)
     p.add_argument('--batch_size', type=int, default=128)
     p.add_argument('--lr', type=float, default=0.01)
+    p.add_argument('--save_dir', type=str, default='runs/cifar10_minimal',
+                   help='Directory to save checkpoints and metrics')
     p.add_argument('--weight_decay', type=float, default=5e-4)
     p.add_argument('--momentum', type=float, default=0.9)
     p.add_argument('--workers', type=int, default=4)
@@ -120,6 +122,8 @@ def main():
         log_probs = torch.log_softmax(logits, dim=1)
         return -(target_probs * log_probs).sum(dim=1).mean()
 
+    os.makedirs(args.save_dir, exist_ok=True)
+
     def evaluate():
         model.eval()
         correct, total = 0, 0
@@ -133,6 +137,9 @@ def main():
         return 100.0 * correct / total
 
     # Train
+    best_acc = 0.0
+    history = []
+
     for epoch in range(args.epochs):
         model.train()
         running_loss = 0.0
@@ -179,8 +186,44 @@ def main():
         dt = time.time() - start
         acc = evaluate()
         print(f'Epoch {epoch+1} done in {dt:.1f}s, test acc {acc:.2f}%')
+        history.append({
+            'epoch': int(epoch + 1),
+            'train_time_s': float(dt),
+            'test_acc': float(acc),
+            'lr': float(optimizer.param_groups[0]['lr'])
+        })
+        # Save best checkpoint
+        if acc > best_acc:
+            best_acc = acc
+            ckpt_path = os.path.join(args.save_dir, 'best.pth')
+            torch.save({'model_state': model.state_dict(),
+                        'best_acc': best_acc,
+                        'epoch': epoch + 1,
+                        'args': vars(args)}, ckpt_path)
+        # Step LR scheduler
         if scheduler is not None:
             scheduler.step()
+
+    # Save metrics JSON
+    try:
+        import json
+        metrics = {
+            'best_acc': float(best_acc),
+            'epochs': int(args.epochs),
+            'batch_size': int(args.batch_size),
+            'lr': float(args.lr),
+            'label_smoothing': float(args.label_smoothing),
+            'mixup': float(args.mixup),
+            'cutmix': float(args.cutmix),
+            'cosine': bool(args.cosine),
+            'amp': bool(args.amp),
+            'device': device.type,
+            'history': history,
+        }
+        with open(os.path.join(args.save_dir, 'metrics.json'), 'w') as f:
+            json.dump(metrics, f, indent=2)
+    except Exception:
+        pass
 
 
 if __name__ == '__main__':
