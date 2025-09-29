@@ -7,6 +7,7 @@ Intended for a quick sanity-check training loop (not tuned for accuracy).
 import os
 import argparse
 import time
+import math
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -30,9 +31,19 @@ def main():
     p.add_argument('--epochs', type=int, default=1)
     p.add_argument('--batch_size', type=int, default=128)
     p.add_argument('--lr', type=float, default=0.01)
+    p.add_argument('--weight_decay', type=float, default=5e-4)
+    p.add_argument('--momentum', type=float, default=0.9)
+    p.add_argument('--workers', type=int, default=4)
+    p.add_argument('--pin_memory', action='store_true')
+    p.add_argument('--label_smoothing', type=float, default=0.0)
+    p.add_argument('--mixup', type=float, default=0.0, help='MixUp alpha; 0 disables')
+    p.add_argument('--cutmix', type=float, default=0.0, help='CutMix alpha; 0 disables')
+    p.add_argument('--cosine', action='store_true', help='Use cosine LR schedule')
+    p.add_argument('--amp', action='store_true', help='Enable CUDA AMP mixed precision')
+    p.add_argument('--compile', action='store_true', help='Use torch.compile for the model')
     args = p.parse_args()
 
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    device = torch.device('cuda' if torch.cuda.is_available() else ('mps' if getattr(torch.backends, 'mps', None) and torch.backends.mps.is_available() else 'cpu'))
 
     # Data
     transform_train = transforms.Compose([
@@ -47,17 +58,67 @@ def main():
     ])
 
     trainset = torchvision.datasets.CIFAR10(root='./data', train=True, download=True, transform=transform_train)
-    trainloader = torch.utils.data.DataLoader(trainset, batch_size=args.batch_size, shuffle=True, num_workers=2)
+    trainloader = torch.utils.data.DataLoader(
+        trainset,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=args.workers,
+        pin_memory=args.pin_memory,
+        persistent_workers=args.workers > 0,
+    )
 
     testset = torchvision.datasets.CIFAR10(root='./data', train=False, download=True, transform=transform_test)
-    testloader = torch.utils.data.DataLoader(testset, batch_size=256, shuffle=False, num_workers=2)
+    testloader = torch.utils.data.DataLoader(
+        testset,
+        batch_size=256,
+        shuffle=False,
+        num_workers=max(1, args.workers // 2),
+        pin_memory=args.pin_memory,
+        persistent_workers=args.workers > 0,
+    )
 
     # Model
     model_path = os.path.join(args.export_dir, 'cnnnet_simple.py')
     model = load_model(model_path).to(device)
 
-    criterion = nn.CrossEntropyLoss()
-    optimizer = optim.SGD(model.parameters(), lr=args.lr, momentum=0.9, weight_decay=5e-4)
+    if args.compile and device.type == 'cuda':
+        try:
+            model = torch.compile(model)  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+    criterion = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
+    optimizer = optim.SGD(model.parameters(), lr=args.lr, momentum=args.momentum, weight_decay=args.weight_decay)
+
+    if args.cosine:
+        lr_min = args.lr * 1e-2
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=lr_min)
+    else:
+        scheduler = None
+
+    use_cuda_amp = args.amp and device.type == 'cuda'
+    scaler = torch.cuda.amp.GradScaler(enabled=use_cuda_amp)
+
+    def rand_bbox(size, lam):
+        W = size[2]
+        H = size[3]
+        cut_rat = math.sqrt(1. - lam)
+        cut_w = int(W * cut_rat)
+        cut_h = int(H * cut_rat)
+        cx = torch.randint(0, W, (1,)).item()
+        cy = torch.randint(0, H, (1,)).item()
+        bbx1 = max(cx - cut_w // 2, 0)
+        bby1 = max(cy - cut_h // 2, 0)
+        bbx2 = min(cx + cut_w // 2, W)
+        bby2 = min(cy + cut_h // 2, H)
+        return bbx1, bby1, bbx2, bby2
+
+    def one_hot(labels, num_classes):
+        return torch.zeros((labels.size(0), num_classes), device=labels.device).scatter_(1, labels.unsqueeze(1), 1.0)
+
+    def soft_cross_entropy(logits, target_probs):
+        log_probs = torch.log_softmax(logits, dim=1)
+        return -(target_probs * log_probs).sum(dim=1).mean()
 
     def evaluate():
         model.eval()
@@ -77,18 +138,49 @@ def main():
         running_loss = 0.0
         start = time.time()
         for i, (images, labels) in enumerate(trainloader):
-            images, labels = images.to(device), labels.to(device)
-            optimizer.zero_grad()
-            outputs = model(images)
-            loss = criterion(outputs, labels)
-            loss.backward()
-            optimizer.step()
+            images, labels = images.to(device, non_blocking=True), labels.to(device, non_blocking=True)
+            optimizer.zero_grad(set_to_none=True)
+
+            do_mix = (args.mixup > 0.0 or args.cutmix > 0.0)
+            mixed_target = None
+
+            if do_mix:
+                if args.cutmix > 0.0 and (args.mixup == 0.0 or torch.rand(1).item() < 0.5):
+                    lam = torch.distributions.Beta(args.cutmix, args.cutmix).sample().item()
+                    rand_index = torch.randperm(images.size(0), device=images.device)
+                    bbx1, bby1, bbx2, bby2 = rand_bbox(images.size(), lam)
+                    images[:, :, bbx1:bbx2, bby1:bby2] = images[rand_index, :, bbx1:bbx2, bby1:bby2]
+                    lam = 1 - ((bbx2 - bbx1) * (bby2 - bby1) / (images.size(-1) * images.size(-2)))
+                    y1 = one_hot(labels, 10)
+                    y2 = one_hot(labels[rand_index], 10)
+                    mixed_target = lam * y1 + (1 - lam) * y2
+                else:
+                    lam = torch.distributions.Beta(args.mixup, args.mixup).sample().item()
+                    rand_index = torch.randperm(images.size(0), device=images.device)
+                    mixed_images = lam * images + (1 - lam) * images[rand_index, :]
+                    y1 = one_hot(labels, 10)
+                    y2 = one_hot(labels[rand_index], 10)
+                    mixed_target = lam * y1 + (1 - lam) * y2
+                    images = mixed_images
+
+            with torch.cuda.amp.autocast(enabled=use_cuda_amp):
+                outputs = model(images)
+                if mixed_target is not None:
+                    loss = soft_cross_entropy(outputs, mixed_target)
+                else:
+                    loss = criterion(outputs, labels)
+
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
             running_loss += loss.item()
             if (i + 1) % 100 == 0:
                 print(f'Epoch {epoch+1} Iter {i+1}: loss={running_loss / (i+1):.4f}')
         dt = time.time() - start
         acc = evaluate()
         print(f'Epoch {epoch+1} done in {dt:.1f}s, test acc {acc:.2f}%')
+        if scheduler is not None:
+            scheduler.step()
 
 
 if __name__ == '__main__':
